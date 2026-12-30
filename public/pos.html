@@ -748,7 +748,14 @@ let currentPosUser = null;
     window.location.href = `/login.html?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`;
     throw new Error('AUTH_REQUIRED');
   }
-  currentPosUser = JSON.parse(raw);
+  try {
+    currentPosUser = JSON.parse(raw);
+  } catch (e) {
+    localStorage.removeItem('scandine_user');
+    localStorage.removeItem('scandine_token');
+    window.location.href = `/login.html?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+    throw new Error('INVALID_SESSION');
+  }
   const badgeEl = document.getElementById('pos-user-name');
   if (badgeEl) {
     badgeEl.innerText = `${currentPosUser.avatar || '👤'} ${currentPosUser.name}`;
@@ -803,7 +810,16 @@ let orders = [];
 let tables = [];
 let audioEnabled = true;
 
-const socket = io();
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const socket = io({ auth: { token: localStorage.getItem('scandine_token') || '' } });
 
 function joinSocketBranch(slug) {
   currentOutletId = `outlet-${slug}`;
@@ -1002,7 +1018,8 @@ function renderKdsTickets() {
   list.forEach((order, index) => {
     // Channel styling
     let channelTagClass = "tag-dinein";
-    let channelTitle = `🍽️ MEJA ${order.tableNumber.replace(/\D/g, '') || '01'}`;
+    const safeTableStr = (order.tableNumber || '01').toString();
+    let channelTitle = `🍽️ MEJA ${escapeHtml(safeTableStr.replace(/\D/g, '') || '01')}`;
     if (order.channel === 'GOFOOD') {
       channelTagClass = "tag-gofood";
       channelTitle = `🟢 GOFOOD #${order.externalOrderId || ''}`;
@@ -1023,14 +1040,14 @@ function renderKdsTickets() {
     // Items list with interactive strike-through
     let itemsHtml = "";
     (order.items || []).forEach((it, itIdx) => {
-      const opts = (it.options || []).map(o => o.value).join(', ');
+      const opts = (it.options || []).map(o => escapeHtml(o.value)).join(', ');
       itemsHtml += `
-        <div class="kds-item-row" id="item-${order.id}-${itIdx}" onclick="toggleItemStrike('item-${order.id}-${itIdx}')">
-          <span class="kds-item-qty">${it.qty}x</span>
+        <div class="kds-item-row" id="item-${escapeHtml(order.id)}-${itIdx}" onclick="toggleItemStrike('item-${escapeHtml(order.id)}-${itIdx}')">
+          <span class="kds-item-qty">${Number(it.qty) || 1}x</span>
           <div class="kds-item-info">
-            <div class="kds-item-title">${it.name}</div>
+            <div class="kds-item-title">${escapeHtml(it.name)}</div>
             ${opts ? `<div class="kds-item-options">${opts}</div>` : ''}
-            ${it.notes ? `<div class="kds-item-notes">📝 ${it.notes}</div>` : ''}
+            ${it.notes ? `<div class="kds-item-notes">📝 ${escapeHtml(it.notes)}</div>` : ''}
           </div>
         </div>
       `;
@@ -1063,7 +1080,7 @@ function renderKdsTickets() {
         <div class="kds-card-head">
           <div>
             <div class="kds-card-title">${channelTitle}</div>
-            <div class="kds-channel-tag ${channelTagClass}">#${order.id.slice(-4)} • ${order.customerName}</div>
+            <div class="kds-channel-tag ${channelTagClass}">#${escapeHtml((order.id || '').slice(-4))} • ${escapeHtml(order.customerName)}</div>
             ${order.driverInfo ? `
               <div style="font-size: 0.75rem; color: #34d399; font-weight: 800; margin-top: 4px;">
                 PIN Driver: ${order.driverInfo.pin}

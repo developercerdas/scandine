@@ -430,23 +430,35 @@ app.post('/api/orders', async (req, res) => {
     const outlet = resolveOutlet(db, outletId);
     const biz = db.businesses.find(b => b.id === outlet.businessId) || db.businesses[0];
 
-    // Validate and compute totals
+    // Validate and compute totals strictly from DB menu prices (prevent price/qty tampering)
+    const cleanText = (v, max = 160) => String(v || '').replace(/[<>]/g, '').trim().slice(0, max);
     let subtotal = 0;
-    const orderItems = items.map(item => {
+    const orderItems = [];
+    for (const item of items) {
       const menu = db.menus.find(m => m.id === item.menuId);
-      const price = menu ? menu.price : item.price;
-      const itemSubtotal = price * item.qty;
+      if (!menu) {
+        return res.status(400).json({ error: "Menu tidak valid atau tidak ditemukan." });
+      }
+      const qty = parseInt(item.qty, 10);
+      if (!Number.isInteger(qty) || qty < 1 || qty > 99) {
+        return res.status(400).json({ error: `Jumlah item (${menu.name}) tidak valid.` });
+      }
+      const price = Number(menu.price) || 0;
+      const itemSubtotal = price * qty;
       subtotal += itemSubtotal;
-      return {
-        menuId: item.menuId,
-        name: menu ? menu.name : item.name,
-        price: price,
-        qty: item.qty,
-        options: item.options || [],
-        notes: item.notes || "",
+      const safeOptions = Array.isArray(item.options)
+        ? item.options.map(o => ({ name: cleanText(o.name, 60), value: cleanText(o.value, 80) }))
+        : [];
+      orderItems.push({
+        menuId: menu.id,
+        name: menu.name,
+        price,
+        qty,
+        options: safeOptions,
+        notes: cleanText(item.notes, 200),
         subtotal: itemSubtotal
-      };
-    });
+      });
+    }
 
     const taxAmount = Math.round((subtotal * outlet.taxRate) / 100);
     const serviceAmount = Math.round((subtotal * outlet.serviceRate) / 100);
@@ -544,11 +556,11 @@ app.post('/api/orders', async (req, res) => {
       outletPhone: outlet.phone || "",
       receiptFooter: outlet.receiptFooter || "Terima kasih atas kunjungan Anda!\nSilakan datang kembali.",
       channel: channel, // 'DINE_IN' | 'PICK_UP' | 'GOFOOD' | 'GRABFOOD' | 'SHOPEEFOOD'
-      tableNumber: channel === 'DINE_IN' ? (tableNumber || "Meja 1") : "Pick-Up",
-      pickupTime: pickupTime || null,
-      customerName: customerName || "Tamu",
-      customerPhone: customerPhone || "-",
-      notes: notes || "",
+      tableNumber: channel === 'DINE_IN' ? (cleanText(tableNumber, 20) || "Meja 1") : "Pick-Up",
+      pickupTime: pickupTime ? cleanText(pickupTime, 30) : null,
+      customerName: cleanText(customerName, 60) || "Tamu",
+      customerPhone: cleanText(customerPhone, 30) || "-",
+      notes: cleanText(notes, 200),
       items: orderItems,
       subtotal,
       tax: taxAmount,
@@ -1391,16 +1403,43 @@ app.post('/api/admin/qris-settings/test', async (req, res) => {
   }
 });
 
-// Universal Webhook for QRIS Payment Gateways (Midtrans / Xendit)
+// Universal Webhook for QRIS Payment Gateways (Midtrans / Xendit) with Signature Verification
 app.post('/api/webhooks/qris', (req, res) => {
   try {
-    const { order_id, transaction_status, external_id, status } = req.body;
+    const { order_id, transaction_status, status_code, gross_amount, signature_key, external_id, status } = req.body;
     const targetOrderId = order_id || external_id;
     if (!targetOrderId) return res.status(400).json({ error: "Missing order_id" });
 
     const db = getDb();
     const order = db.orders.find(o => o.id === targetOrderId);
     if (!order) return res.status(404).json({ error: "Order not found" });
+
+    const outlet = db.outlets.find(o => o.id === order.outletId);
+    const qrisConf = (outlet && outlet.qrisSettings) || {};
+    const provider = (qrisConf.gatewayProvider || 'MIDTRANS').toUpperCase();
+
+    // Verify authenticity: Midtrans SHA512 signature, Xendit callback token, or authenticated Staff Bearer token
+    let verified = false;
+    const authHeader = req.headers.authorization || '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const staffUser = verifyToken(bearerToken);
+    if (staffUser && hasOutletAccess(staffUser, { id: order.outletId, slug: order.outletId.replace('outlet-', '') })) {
+      verified = true;
+    } else if (qrisConf.mode === 'GATEWAY' && qrisConf.serverKey) {
+      if (provider === 'MIDTRANS' && signature_key && status_code && gross_amount !== undefined) {
+        const expectedSig = crypto
+          .createHash('sha512')
+          .update(`${targetOrderId}${status_code}${gross_amount}${qrisConf.serverKey}`)
+          .digest('hex');
+        if (signature_key === expectedSig) verified = true;
+      } else if (provider === 'XENDIT' && req.headers['x-callback-token'] && req.headers['x-callback-token'] === qrisConf.serverKey) {
+        verified = true;
+      }
+    }
+
+    if (!verified) {
+      return res.status(403).json({ error: "Signature atau otorisasi webhook QRIS tidak valid." });
+    }
 
     const isSuccess = transaction_status === 'settlement' || transaction_status === 'capture' || status === 'COMPLETED' || status === 'PAID';
     if (isSuccess) {
@@ -1422,9 +1461,20 @@ app.post('/api/webhooks/qris', (req, res) => {
 });
 
 // --------------------------------------------------------------------------
-// AUTHENTICATION & MULTI-GERAI PRIVACY API
+// AUTHENTICATION & MULTI-GERAI PRIVACY API (WITH BRUTE-FORCE RATE LIMIT)
 // --------------------------------------------------------------------------
+const loginAttempts = new Map(); // ip -> { count, resetAt }
+const LOGIN_WINDOW_MS = 5 * 60 * 1000;
+const MAX_LOGIN_FAILS = 10;
+
 app.post('/api/auth/login', (req, res) => {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const now = Date.now();
+  const record = loginAttempts.get(ip);
+  if (record && record.resetAt > now && record.count >= MAX_LOGIN_FAILS) {
+    return res.status(429).json({ error: "Terlalu banyak percobaan login gagal. Coba lagi dalam 5 menit." });
+  }
+
   const { username, password } = req.body;
   if (!username || !password) {
     return res.status(400).json({ error: "Username dan password wajib diisi." });
@@ -1436,8 +1486,14 @@ app.post('/api/auth/login', (req, res) => {
   );
 
   if (!user) {
+    const next = (!record || record.resetAt <= now)
+      ? { count: 1, resetAt: now + LOGIN_WINDOW_MS }
+      : { count: record.count + 1, resetAt: record.resetAt };
+    loginAttempts.set(ip, next);
     return res.status(401).json({ error: "Username atau password salah." });
   }
+
+  loginAttempts.delete(ip);
 
   let assignedOutlet = null;
   if (user.allowedOutlets && user.allowedOutlets[0] !== '*') {
@@ -1519,10 +1575,20 @@ app.get('/admin', (req, res) => {
 // SOCKET.IO REAL-TIME CHANNELS (PER OUTLET)
 // --------------------------------------------------------------------------
 io.on('connection', (socket) => {
-  // Staff joins specific outlet room
-  socket.on('join_staff', (outletId = 'outlet-senopati') => {
-    socket.join(`staff_${outletId}`);
-    socket.join('staff_global');
+  // Staff joins specific outlet room (requires valid signed staff token)
+  socket.on('join_staff', (payload = 'outlet-senopati') => {
+    const outletId = typeof payload === 'string' ? payload : (payload?.outletId || 'outlet-senopati');
+    const token = socket.handshake?.auth?.token || (typeof payload === 'object' ? payload?.token : null);
+    const staffUser = verifyToken(token);
+    if (!staffUser || !STAFF_ROLES.includes((staffUser.role || '').toUpperCase())) {
+      return;
+    }
+    if (hasOutletAccess(staffUser, { id: outletId, slug: outletId.replace('outlet-', '') })) {
+      socket.join(`staff_${outletId}`);
+      if (['OWNER', 'ADMIN'].includes((staffUser.role || '').toUpperCase())) {
+        socket.join('staff_global');
+      }
+    }
   });
 
   // Customer joins room for their specific order

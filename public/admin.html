@@ -1207,7 +1207,14 @@ function verifyAuth() {
     window.location.href = `/login.html?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`;
     return false;
   }
-  currentUser = JSON.parse(raw);
+  try {
+    currentUser = JSON.parse(raw);
+  } catch (e) {
+    localStorage.removeItem('scandine_user');
+    localStorage.removeItem('scandine_token');
+    window.location.href = `/login.html?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+    return false;
+  }
 
   // STRICT ACCESS CONTROL: Only OWNER and ADMIN are permitted into Backoffice Admin!
   const allowedRoles = ['OWNER', 'ADMIN'];

@@ -1292,7 +1292,6 @@ app.put('/api/admin/store-profile', (req, res) => {
   if (receiptFooter !== undefined) outlet.receiptFooter = receiptFooter.trim();
   if (logoUrl !== undefined) {
     outlet.logoUrl = logoUrl.trim();
-    biz.logoUrl = logoUrl.trim();
   }
   if (wifiSsid !== undefined) outlet.wifiSsid = wifiSsid.trim();
   if (wifiPassword !== undefined) outlet.wifiPassword = wifiPassword.trim();
